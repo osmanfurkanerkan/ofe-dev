@@ -219,6 +219,9 @@
 
     <!-- ================= HAKKIMDA ================= -->
     <section id="about" class="relative z-10 py-14 md:py-20 border-t border-line" data-aos="fade-up">
+      <!-- Dönen 3D mimari modeli (sadece geniş ekranda; script en altta) -->
+      <div id="arch3d" aria-hidden="true" style="display:none;position:absolute;right:0;top:50%;transform:translateY(-50%);width:330px;height:360px;pointer-events:none;"></div>
+
       <p class="font-mono text-xs font-medium text-accent-text tracking-[0.14em] mb-3" data-en="// 01 — ABOUT">// 01 — HAKKIMDA</p>
 
       <div class="max-w-3xl" data-aos="fade-up" data-aos-delay="80">
@@ -1844,99 +1847,150 @@
       render(); window.__onLang.push(render);
     })();
 
-    // ---- Hero canvas (sakin parçacık ağı) — md altında çalışmaz, reduced-motion'da tek sabit kare ----
+    // ---- Hero canvas (dönen ağ küresi) — md altında çalışmaz, reduced-motion'da tek sabit kare ----
+    // Kütüphanesiz: noktalar küre üstüne dizilir, 3D'de döndürülüp 2D canvas'a izdüşürülür.
     (function () {
       var canvas = document.getElementById('hero-interactive-canvas');
       var hero = document.getElementById('hero');
       if (!canvas || !hero) return;
       var desktop = window.matchMedia('(min-width: 768px)');
       var ctx = canvas.getContext('2d');
+      var root = document.documentElement;
 
-      var particles = [];
-      var COUNT = 35;
-      var LINK_DIST = 125;       // partiküller arası bağ mesafesi
-      var MOUSE_RADIUS = 140;    // fare etki yarıçapı
-      var RGB = '88, 139, 139';  // #588B8B
-      var mouse = { x: null, y: null, active: false };
+      var COUNT = 150;          // küre üstündeki düğüm sayısı
+      var NEIGHBORS = 3;        // her düğümün bağlandığı en yakın komşu sayısı
+      var PULSES = 7;           // bağlantılar üstünde akan sinyal sayısı
+      var SPEED = 0.00012;      // dönüş hızı (radyan / ms)
+
+      var nodes = [], edges = [], pulses = [];
+      var W = 0, H = 0, dpr = 1, cx = 0, cy = 0, R = 0;
+      var tiltX = 0, tiltY = 0, targetX = 0, targetY = 0;
+      var angle = 0.6, last = 0;
+
+      function rgbVar(name, fallback) {
+        var v = getComputedStyle(root).getPropertyValue(name).trim();
+        return v ? v.split(/\s+/).join(', ') : fallback;
+      }
+      function colors() {
+        var dark = root.classList.contains('dark');
+        return {
+          line: rgbVar('--c-accent', '88, 139, 139'),
+          // açık temada #D0FFD6 zeminde kaybolur, o yüzden koyu vurgu rengi
+          glow: dark ? rgbVar('--c-highlight', '208, 255, 214') : rgbVar('--c-accent-text', '63, 111, 111'),
+          alpha: dark ? 1 : 0.85
+        };
+      }
+
+      // Fibonacci küresi: noktaları küre üstüne eşit aralıkla dağıtır
+      function makeSphere() {
+        nodes = []; edges = [];
+        var golden = Math.PI * (3 - Math.sqrt(5));
+        for (var i = 0; i < COUNT; i++) {
+          var y = 1 - (i / (COUNT - 1)) * 2;
+          var r = Math.sqrt(1 - y * y);
+          var t = golden * i;
+          nodes.push({ x: Math.cos(t) * r, y: y, z: Math.sin(t) * r });
+        }
+        var seen = {};
+        for (var a = 0; a < COUNT; a++) {
+          var d = [];
+          for (var b = 0; b < COUNT; b++) {
+            if (a === b) continue;
+            var dx = nodes[a].x - nodes[b].x, dy = nodes[a].y - nodes[b].y, dz = nodes[a].z - nodes[b].z;
+            d.push([dx * dx + dy * dy + dz * dz, b]);
+          }
+          d.sort(function (p, q) { return p[0] - q[0]; });
+          for (var k = 0; k < NEIGHBORS; k++) {
+            var b2 = d[k][1], key = a < b2 ? a + '-' + b2 : b2 + '-' + a;
+            if (!seen[key]) { seen[key] = 1; edges.push([a, b2]); }
+          }
+        }
+        pulses = [];
+        for (var p = 0; p < PULSES; p++) pulses.push(newPulse(Math.random()));
+      }
+      function newPulse(t) {
+        return { e: (Math.random() * edges.length) | 0, t: t || 0, v: 0.00035 + Math.random() * 0.0004 };
+      }
 
       function size() {
         var r = hero.getBoundingClientRect();
-        canvas.width = r.width;
-        canvas.height = r.height;
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        W = r.width; H = r.height;
+        canvas.width = Math.round(W * dpr);
+        canvas.height = Math.round(H * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        // Küre sağ tarafta, metnin arkasında hafifçe durur
+        R = Math.min(H * 0.46, W * 0.3);
+        cx = W - R * 0.95;
+        cy = H * 0.52;
       }
 
-      function makeParticles() {
-        particles = [];
-        for (var i = 0; i < COUNT; i++) {
-          particles.push({
-            x: Math.random() * canvas.width,
-            y: Math.random() * canvas.height,
-            vx: (Math.random() - 0.5) * 0.3,
-            vy: (Math.random() - 0.5) * 0.3
-          });
+      // 3D nokta -> döndür -> ekrana izdüşür
+      var proj = [];
+      function project() {
+        var ca = Math.cos(angle), sa = Math.sin(angle);
+        var rx = 0.35 + tiltY, cxr = Math.cos(rx), sxr = Math.sin(rx);
+        var ry = tiltX, cyr = Math.cos(ry), syr = Math.sin(ry);
+        for (var i = 0; i < nodes.length; i++) {
+          var n = nodes[i];
+          // Y ekseni etrafında sürekli dönüş
+          var x = n.x * ca - n.z * sa, z = n.x * sa + n.z * ca, y = n.y;
+          // fareye göre hafif eğim
+          var x2 = x * cyr - z * syr, z2 = x * syr + z * cyr;
+          var y2 = y * cxr - z2 * sxr, z3 = y * sxr + z2 * cxr;
+          var persp = 1 / (1 + z3 * 0.35);
+          proj[i] = { x: cx + x2 * R * persp, y: cy + y2 * R * persp, z: z3, d: (1 - z3) / 2 };
         }
       }
 
-      function draw(move) {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
-        for (var i = 0; i < particles.length; i++) {
-          var p = particles[i];
-          if (move && mouse.active) {
-            var dxm = mouse.x - p.x, dym = mouse.y - p.y;
-            var dm = Math.sqrt(dxm * dxm + dym * dym);
-            if (dm < MOUSE_RADIUS && dm > 0.01) {
-              var pull = (1 - dm / MOUSE_RADIUS) * 0.3;
-              p.x += (dxm / dm) * pull;
-              p.y += (dym / dm) * pull;
-              ctx.beginPath();
-              ctx.moveTo(mouse.x, mouse.y);
-              ctx.lineTo(p.x, p.y);
-              ctx.strokeStyle = 'rgba(' + RGB + ', ' + (0.3 * (1 - dm / MOUSE_RADIUS)) + ')';
-              ctx.lineWidth = 0.5;
-              ctx.stroke();
-            }
-          }
-          if (move) {
-            p.x += p.vx; p.y += p.vy;
-            if (p.x < 0 || p.x > canvas.width) p.vx *= -1;
-            if (p.y < 0 || p.y > canvas.height) p.vy *= -1;
-            p.x = Math.max(0, Math.min(canvas.width, p.x));
-            p.y = Math.max(0, Math.min(canvas.height, p.y));
-          }
-          ctx.beginPath();
-          ctx.arc(p.x, p.y, 1.75, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(' + RGB + ', 0.4)';
-          ctx.fill();
+      function draw(dt) {
+        ctx.clearRect(0, 0, W, H);
+        var c = colors();
+        project();
+        ctx.lineWidth = 0.7;
+        for (var i = 0; i < edges.length; i++) {
+          var a = proj[edges[i][0]], b = proj[edges[i][1]];
+          var depth = (a.d + b.d) / 2;            // 1 = öne yakın, 0 = arkada
+          ctx.strokeStyle = 'rgba(' + c.line + ', ' + (0.04 + 0.17 * depth) * c.alpha + ')';
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
         }
-        for (var a = 0; a < particles.length; a++) {
-          for (var b = a + 1; b < particles.length; b++) {
-            var dx = particles[a].x - particles[b].x;
-            var dy = particles[a].y - particles[b].y;
-            var d = Math.sqrt(dx * dx + dy * dy);
-            if (d < LINK_DIST) {
-              ctx.beginPath();
-              ctx.moveTo(particles[a].x, particles[a].y);
-              ctx.lineTo(particles[b].x, particles[b].y);
-              ctx.strokeStyle = 'rgba(' + RGB + ', ' + (0.18 * (1 - d / LINK_DIST)) + ')';
-              ctx.lineWidth = 0.75;
-              ctx.stroke();
-            }
-          }
+        for (var j = 0; j < proj.length; j++) {
+          var p = proj[j];
+          ctx.fillStyle = 'rgba(' + c.line + ', ' + (0.12 + 0.45 * p.d) * c.alpha + ')';
+          ctx.beginPath(); ctx.arc(p.x, p.y, 0.8 + 1.4 * p.d, 0, Math.PI * 2); ctx.fill();
+        }
+        // Sinyaller: bağlantılar üstünde akan parlak noktalar
+        for (var s = 0; s < pulses.length; s++) {
+          var pu = pulses[s];
+          if (dt) { pu.t += pu.v * dt; if (pu.t >= 1) pulses[s] = pu = newPulse(0); }
+          var e = edges[pu.e], A = proj[e[0]], B = proj[e[1]];
+          var px = A.x + (B.x - A.x) * pu.t, py = A.y + (B.y - A.y) * pu.t;
+          var dd = A.d + (B.d - A.d) * pu.t;
+          ctx.strokeStyle = 'rgba(' + c.glow + ', ' + (0.25 + 0.6 * dd) * c.alpha + ')';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath(); ctx.moveTo(A.x, A.y); ctx.lineTo(px, py); ctx.stroke();
+          ctx.fillStyle = 'rgba(' + c.glow + ', ' + (0.4 + 0.6 * dd) * c.alpha + ')';
+          ctx.beginPath(); ctx.arc(px, py, 1.6 + 1.6 * dd, 0, Math.PI * 2); ctx.fill();
         }
       }
 
       var visible = true, running = false;
-      function step() {
+      function step(now) {
         if (!visible || !desktop.matches) { running = false; return; }
-        draw(true);
+        var dt = last ? Math.min(now - last, 50) : 16;
+        last = now;
+        angle += SPEED * dt;
+        tiltX += (targetX - tiltX) * 0.04;
+        tiltY += (targetY - tiltY) * 0.04;
+        draw(dt);
         requestAnimationFrame(step);
       }
       function start() {
         if (!desktop.matches) return;
-        if (REDUCED) { draw(false); return; }   // tek sabit kare, döngü yok
-        if (!running) { running = true; requestAnimationFrame(step); }
+        if (REDUCED) { draw(0); return; }      // tek sabit kare, döngü yok
+        if (!running) { running = true; last = 0; requestAnimationFrame(step); }
       }
-      function init() { size(); makeParticles(); start(); }
+      function init() { size(); if (!nodes.length) makeSphere(); start(); }
 
       if ('IntersectionObserver' in window) {
         new IntersectionObserver(function (entries) {
@@ -1946,12 +2000,14 @@
       }
       hero.addEventListener('mousemove', function (e) {
         var r = hero.getBoundingClientRect();
-        mouse.x = e.clientX - r.left;
-        mouse.y = e.clientY - r.top;
-        mouse.active = true;
+        targetX = ((e.clientX - r.left) / r.width - 0.5) * 0.5;
+        targetY = ((e.clientY - r.top) / r.height - 0.5) * 0.35;
       });
-      hero.addEventListener('mouseleave', function () { mouse.active = false; });
-      window.addEventListener('resize', function () { size(); if (REDUCED) start(); });
+      hero.addEventListener('mouseleave', function () { targetX = 0; targetY = 0; });
+      window.addEventListener('resize', function () { if (!desktop.matches) return; size(); if (REDUCED) start(); });
+      // Tema değişince sabit karede de rengi güncelle
+      new MutationObserver(function () { if (REDUCED && desktop.matches) draw(0); })
+        .observe(root, { attributes: true, attributeFilter: ['class'] });
       if (desktop.addEventListener) desktop.addEventListener('change', function () { if (desktop.matches) init(); });
 
       if (desktop.matches) init();
@@ -2061,6 +2117,155 @@
   <script>
     if (window.__applySavedLang) window.__applySavedLang();
     if (window.AOS) AOS.init({ duration: 500, once: true, offset: 60, easing: 'ease-out-cubic', disable: REDUCED });
+  </script>
+  <!-- ================= 3D MİMARİ MODELİ (Hakkımda bölümü) =================
+       Model Blender'da yapıldı: assets/architecture.glb (Veri · Servisler · API · Frontend).
+       Three.js sadece geniş ekranda ve bölüm görünüme yaklaşınca yüklenir. -->
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+  <script type="module">
+    (function () {
+      var box = document.getElementById('arch3d');
+      var section = document.getElementById('about');
+      if (!box || !section) return;
+      var wide = window.matchMedia('(min-width: 1180px)');
+      var reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      var started = false;
+
+      function show() { box.style.display = wide.matches ? 'block' : 'none'; }
+      show();
+      if (wide.addEventListener) wide.addEventListener('change', function () { show(); maybeStart(); });
+
+      function maybeStart() {
+        if (started || !wide.matches) return;
+        if (!('IntersectionObserver' in window)) { started = true; boot(); return; }
+        var io = new IntersectionObserver(function (entries) {
+          if (entries[0].isIntersecting) { io.disconnect(); started = true; boot(); }
+        }, { rootMargin: '300px' });
+        io.observe(section);
+      }
+      maybeStart();
+
+      async function boot() {
+        var THREE = await import('three');
+        var { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+        var root = document.documentElement;
+
+        var renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        box.appendChild(renderer.domElement);
+        renderer.domElement.style.width = '100%';
+        renderer.domElement.style.height = '100%';
+
+        var scene = new THREE.Scene();
+        var camera = new THREE.PerspectiveCamera(30, 1, 0.1, 100);
+        camera.position.set(5.6, 3.4, 5.6);
+        camera.lookAt(0, -0.1, 0);
+
+        var hemi = new THREE.HemisphereLight(0xffffff, 0x122c34, 1.6);
+        scene.add(hemi);
+        var key = new THREE.DirectionalLight(0xffffff, 2.2);
+        key.position.set(4, 6, 3);
+        scene.add(key);
+
+        var pivot = new THREE.Group();
+        scene.add(pivot);
+
+        // Katmanlar arası akan veri paketleri (boruların üstünde)
+        var packets = [];
+        function makePackets(model) {
+          var geo = new THREE.SphereGeometry(0.05, 16, 12);
+          var mat = new THREE.MeshBasicMaterial({ color: 0xd0ffd6 });
+          model.traverse(function (o) {
+            if (!o.isMesh || o.name.indexOf('Pipe_') !== 0) return;
+            var b = new THREE.Box3().setFromObject(o);
+            var c = b.getCenter(new THREE.Vector3());
+            for (var k = 0; k < 2; k++) {
+              var m = new THREE.Mesh(geo, mat);
+              m.userData = { x: c.x, z: c.z, y0: b.min.y, y1: b.max.y, t: Math.random(), v: 0.25 + Math.random() * 0.2, up: k === 0 };
+              pivot.add(m);
+              packets.push(m);
+            }
+          });
+          return mat;
+        }
+
+        var packetMat = null;
+        function themeColors() {
+          // Açık temada açık yeşil paketler kaybolur; koyu vurgu rengine geç
+          var dark = root.classList.contains('dark');
+          if (packetMat) packetMat.color.set(dark ? 0xd0ffd6 : 0x3f6f6f);
+          hemi.groundColor.set(dark ? 0x122c34 : 0xd5dad6);
+        }
+
+        var gltf = await new GLTFLoader().loadAsync('./assets/architecture.glb');
+        var model = gltf.scene;
+        pivot.add(model);
+        packetMat = makePackets(model);
+        themeColors();
+        new MutationObserver(function () { themeColors(); if (reduced) render(); })
+          .observe(root, { attributes: true, attributeFilter: ['class'] });
+
+        function resize() {
+          var w = box.clientWidth, h = box.clientHeight;
+          if (!w || !h) return;
+          renderer.setSize(w, h, false);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+        }
+        resize();
+        window.addEventListener('resize', function () { resize(); if (reduced) render(); });
+
+        var tx = 0, ty = 0, mx = 0, my = 0;
+        section.addEventListener('mousemove', function (e) {
+          var r = section.getBoundingClientRect();
+          tx = ((e.clientX - r.left) / r.width - 0.5) * 0.4;
+          ty = ((e.clientY - r.top) / r.height - 0.5) * 0.2;
+        });
+        section.addEventListener('mouseleave', function () { tx = 0; ty = 0; });
+
+        function updatePackets(dt) {
+          for (var i = 0; i < packets.length; i++) {
+            var u = packets[i].userData;
+            u.t = (u.t + u.v * dt) % 1;
+            var t = u.up ? u.t : 1 - u.t;
+            packets[i].position.set(u.x, u.y0 + (u.y1 - u.y0) * t, u.z);
+          }
+        }
+        function render() { renderer.render(scene, camera); }
+
+        pivot.rotation.y = -0.5;
+        if (reduced) { updatePackets(0); render(); return; }   // tek sabit kare
+
+        var visible = true, running = false, last = 0;
+        function loop(now) {
+          if (!visible || !wide.matches) { running = false; return; }
+          var dt = last ? Math.min((now - last) / 1000, 0.05) : 0.016;
+          last = now;
+          pivot.rotation.y += dt * 0.18;
+          mx += (tx - mx) * 0.05; my += (ty - my) * 0.05;
+          pivot.rotation.x = my;
+          pivot.position.x = mx * 0.6;
+          updatePackets(dt);
+          render();
+          requestAnimationFrame(loop);
+        }
+        function go() { if (!running) { running = true; last = 0; requestAnimationFrame(loop); } }
+        new IntersectionObserver(function (entries) {
+          visible = entries[0].isIntersecting;
+          if (visible) go();
+        }).observe(section);
+        if (wide.addEventListener) wide.addEventListener('change', function () { if (wide.matches) { resize(); go(); } });
+        go();
+      }
+    })();
   </script>
 </body>
 </html>
